@@ -33,6 +33,10 @@ def test_markdown_math_lists_and_cjk_bold():
     assert nested.count("<li>") == 3
     assert "<strong>模型预测控制（MPC）</strong>的系统" in render_markdown("**模型预测控制（MPC）**的系统")
     assert "<msubsup>" in render_markdown("矩阵 $W_i^{2}$ 的范数")
+    # 转换库不支持 textsc, texttt 中的尖括号曾破坏 MathML 解析.
+    text_commands = render_markdown(r"$\{\textsc{no\_action}\}$ 与 $\texttt{<CONF>}$")
+    assert "math-error" not in text_commands
+    assert "<mtext>no_action</mtext>" in text_commands and "&lt;CONF&gt;</mtext>" in text_commands
     display = render_markdown("公式：\n$$x=1$$\n继续说明。")
     assert '<span class="math display">' in display and "<div" not in display
     # 价格不能被当成公式分隔符, 带 LaTeX 命令的邻接算子仍是公式.
@@ -158,12 +162,15 @@ def test_web_reader_publishes_immutable_details_before_index(monkeypatch, tmp_pa
     state = {"date": "2026-11-09", "candidates": [{"arxiv_id": "2611.12345", "title": "Paper",
              "abstract": "Abstract", "authors": ["Author"], "matched_direction": "robotics"}],
              "core_ids": ["2611.12345"], "analyses": {"2611.12345": {"direction": "robotics",
-             "one_line_summary": "searchable summary", "key_terms": ["robot"]}},
-             "deep_research_reports": {"2611.12345": "# Method\nFull analysis $x^2$."}}
+             "one_line_summary": "searchable summary", "key_terms": ["robot"],
+             "generation_model": "analysis-model"}},
+             "deep_research_reports": {"2611.12345": "> 生成模型：`synthesis-model`\n\n# Method\nFull analysis $x^2$."}}
     summary = {"status": "completed"}
     standalone = embedded_papers(generate_html_report(state, summary))
     page, assets = generate_web_report(state, summary)
     index = embedded_papers(page)
+    assert standalone[0]["analysis"]["generation_model"] == "analysis-model"
+    assert "生成模型：<code>synthesis-model</code>" in standalone[0]["report_html"]
     assert "report_html" not in index[0] and "abstract_html" not in index[0]
     assert index[0]["analysis"] == {"terms": ["robot"], "one_line": "searchable summary"}
     assert json.loads(assets[index[0]["detail_url"]]) == standalone[0]

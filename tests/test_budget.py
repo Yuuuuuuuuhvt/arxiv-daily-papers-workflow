@@ -10,6 +10,7 @@ import pytest
 
 from src import llm_client
 from src.budget import BudgetExceeded, RunBudget, current_budget, parse_cost
+from src.models import ModelCompletion
 
 MODEL = "vendor/model"
 # Worst case per attempt with max_tokens=100: 1000*1/1e6 + 100*2/1e6 = 0.0012
@@ -176,7 +177,8 @@ def test_client_payload_price_caps_and_retry_accounting(tmp_path, monkeypatch):
         if len(requests) == 1:
             return httpx.Response(503, json={"usage": {"cost": 0.0005}, "id": "gen-1"})
         return httpx.Response(200, json={
-            "id": "gen-2", "usage": {"cost": 0.0007, "prompt_tokens": 10,
+            "id": "gen-2", "model": "vendor/model-snapshot",
+            "usage": {"cost": 0.0007, "prompt_tokens": 10,
                                      "completion_tokens": 5},
             "choices": [{"message": {"content": "ok"}}]})
 
@@ -190,14 +192,14 @@ def test_client_payload_price_caps_and_retry_accounting(tmp_path, monkeypatch):
         token = current_budget.set(budget)
         try:
             plugins = [{"id": "file-parser", "pdf": {"engine": "native"}}]
-            out = await llm_client.call_llm(
+            out = await llm_client.complete_llm(
                 MODEL, [{"role": "user", "content": "secret prompt"}], plugins=plugins)
         finally:
             current_budget.reset(token)
         return out, budget
 
     out, budget = asyncio.run(scenario())
-    assert out == "ok"
+    assert out == ModelCompletion("ok", "vendor/model-snapshot")
     body = requests[0]
     assert body["max_tokens"] == 100  # defaults to max_output_tokens
     assert body["provider"] == {
@@ -279,7 +281,7 @@ def test_streaming_file_call_ledger_protection(tmp_path, monkeypatch):
             raise httpx.ReadError("connection reset")
 
     bodies = {
-        "ok": sse(delta("hel"), delta("lo", "stop"), usage, "[DONE]"),
+        "ok": sse({**delta("hel"), "model": "vendor/stream-snapshot"}, delta("lo", "stop"), usage, "[DONE]"),
         "error_event": sse(delta("x"), {"error": {"message": "secret upstream text"}},
                            usage, "[DONE]"),
         "no_usage": sse(delta("x", "stop"), "[DONE]"),
@@ -310,7 +312,7 @@ def test_streaming_file_call_ledger_protection(tmp_path, monkeypatch):
         token = current_budget.set(budget)
         try:
             try:
-                out = await llm_client.call_llm(MODEL, messages, plugins=plugins)
+                out = await llm_client.complete_llm(MODEL, messages, plugins=plugins)
             except Exception as exc:
                 out = exc
         finally:
@@ -340,7 +342,7 @@ def test_streaming_file_call_ledger_protection(tmp_path, monkeypatch):
 
     # Normal stream: chunks are joined and the final usage.cost is settled.
     out, snap = asyncio.run(run("ok", "ok.json"))
-    assert out == "hello"
+    assert out == ModelCompletion("hello", "vendor/stream-snapshot")
     body = requests[0]
     assert body["stream"] is True and body["stream_options"] == {"include_usage": True}
     assert body["max_tokens"] == 100 and body["provider"]["max_price"]["request"] == 0

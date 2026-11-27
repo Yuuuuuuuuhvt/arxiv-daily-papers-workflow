@@ -116,10 +116,12 @@ def _keep_safe_href(match: re.Match[str]) -> str:
 @lru_cache(maxsize=4096)
 def _mathml(latex: str, display: bool) -> str:
     """保留公式的上下标与转义, 只允许没有外部资源的数学标记."""
-    # 转换库缺少标准 arg 算子, 且 text 的内容未做 XML 转义.
+    # 转换库缺少标准 arg 算子与 textsc, 且各个文本命令的内容未做 XML 转义.
     # 只兼容等价记法和字面文本, 不修改公式的数学含义.
     latex = re.sub(r"\\arg\b", lambda _: r"\operatorname{arg}", latex)
-    latex = re.sub(r"(\\text\{)([^{}]*)(\})", lambda m:
+    # MathML 没有小型大写字体, 改用普通文本保留原字母.
+    latex = re.sub(r"\\textsc(?=\{)", lambda _: r"\text", latex)
+    latex = re.sub(r"(\\(?:text(?:bf|it|md|normal|rm|sf|tt|up)?|mbox)\{)([^{}]*)(\})", lambda m:
                    m[1] + html.escape(m[2], quote=False) + m[3], latex)
     tree = ElementTree.fromstring(convert(latex, display="block" if display else "inline"))
     for node in tree.iter():
@@ -254,6 +256,7 @@ def _build_papers(state: dict, notes: dict) -> list[dict]:
             "level": "核心" if pid in core else "外围",
             "analysis": {
                 "one_line": _text_or_missing(analysis.get("one_line_summary")),
+                "generation_model": analysis.get("generation_model"),
                 "detail_html": render_markdown(_text_or_missing(analysis.get("detailed_summary"))),
                 "terms": analysis.get("key_terms") or [],
                 "related": _text_or_missing(analysis.get("related_work_context")),

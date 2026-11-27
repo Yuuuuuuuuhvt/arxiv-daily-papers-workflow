@@ -28,6 +28,10 @@
 
 {{ paper.tags_display }} | Score: {{ paper.weighted_score }}/5.0
 
+{% if paper.generation_model %}
+**摘要级分析模型**: `{{ paper.generation_model }}`
+
+{% endif %}
 > {{ paper.one_line_summary }}
 
 **Authors**: {{ paper.authors_str }}
@@ -56,6 +60,10 @@
 
 {{ paper.tags_display }} | Score: {{ paper.weighted_score }}/5.0 | {{ paper.direction_display }}
 
+{% if paper.generation_model %}
+**摘要级分析模型**: `{{ paper.generation_model }}`
+
+{% endif %}
 > {{ paper.one_line_summary }}
 
 **Authors**: {{ paper.authors_str }}
@@ -93,6 +101,10 @@
 
 Score: {{ paper.weighted_score }}/5.0 | {{ paper.direction_display }}
 
+{% if paper.generation_model %}
+**摘要级分析模型**: `{{ paper.generation_model }}`
+
+{% endif %}
 > {{ paper.one_line_summary }}
 
 **Authors**: {{ paper.authors_str }}

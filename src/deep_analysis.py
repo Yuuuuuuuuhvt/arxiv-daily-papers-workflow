@@ -5,8 +5,8 @@ import logging
 
 from .config import load_affiliations, load_config, load_prompt
 from .budget import BudgetExceeded
-from .llm_client import call_llm
-from .models import AnalysisResult, ArxivPaper
+from .llm_client import complete_llm
+from .models import AnalysisResult, ArxivPaper, ModelCompletion
 
 logger = logging.getLogger(__name__)
 
@@ -110,23 +110,50 @@ async def analyze_paper(
             f"aligns with the reader's focus described above.\n\n"
         )
     user_msg += "Produce the analysis JSON."
+    provider = model_config.get("provider", "openrouter")
 
-    try:
-        raw = await call_llm(
+    async def request_analysis(correct_format: bool = False) -> ModelCompletion:
+        prompt = user_msg
+        if correct_format:
+            prompt += (" Return exactly one JSON object, without Markdown or surrounding commentary."
+                       " Escape quotes, backslashes and newlines inside JSON strings.")
+        return await complete_llm(
             model=model_config["model_id"],
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_msg},
+                {"role": "user", "content": prompt},
             ],
-            temperature=model_config.get("temperature", 0.2),
+            temperature=0 if correct_format else model_config.get("temperature", 0.2),
             api_key=api_key,
-            provider=model_config.get("provider", "openrouter"),
+            provider=provider,
         )
-        data = _parse_analysis(raw)
-        analysis = _dict_to_analysis(data)
+
+    def parse_result(completion: ModelCompletion) -> AnalysisResult:
+        result = _dict_to_analysis(_parse_analysis(completion.text))
+        if provider == "aria-relay" and not all(
+            isinstance(summary, str) and summary.strip()
+            for summary in (result.one_line_summary, result.detailed_summary)
+        ):
+            raise ValueError("Aria response is missing a structured summary")
+        result.generation_model = completion.model
+        return result
+
+    try:
+        completion = await request_analysis()
+        try:
+            analysis = parse_result(completion)
+        except (AttributeError, TypeError, ValueError) as error:
+            if provider != "aria-relay":
+                raise
+            logger.warning("Invalid Aria analysis for %s (%s), requesting corrected JSON",
+                           paper.arxiv_id, type(error).__name__)
+            analysis = parse_result(await request_analysis(correct_format=True))
     except BudgetExceeded:
         raise
-    except Exception:
+    except Exception as error:
+        if provider == "aria-relay":
+            logger.error("Aria analysis failed for %s (%s)", paper.arxiv_id, type(error).__name__)
+            raise
         logger.exception("Deep analysis failed for %s, using defaults", paper.arxiv_id)
         analysis = AnalysisResult(
             one_line_summary=paper.title,

@@ -56,6 +56,10 @@ With the commands above, trial results are stored under `storage/data/trial`. A 
 | `papers_index.json` | Persistent index used to avoid processing papers again |
 | `run-metadata/YYYY-MM-DD.json` | Collection counts and processing outcome |
 
+HTML and Markdown reports identify the model that generated each paper's abstract analysis and extended interpretation. For segmented interpretations, the label identifies the model that wrote the final report. The email digest labels its abstract summaries. Labels use the model from the response, or the successful relay route if the relay omits it. Reports without recorded model information omit the labels.
+
+To generate web-mode pages for older Markdown reports, run `PAPERS_WEB_REPORTS=1 python -m src.rebuild_web_reports --data-dir <path>` with the data directory that contains `papers_index.json` and `reports/`. The command fetches metadata from arXiv, skips dates that already have an HTML report, and makes no model calls.
+
 The default report date uses UTC. Keep the data directory between runs to preserve deduplication. An empty retry preserves an existing report for the same date. Rejected papers are not indexed, so repeated limited trials can select the same rejected candidates; trial mode is a setup check, not a continuous subscription. Model stages can fall back to default analysis after API failures, so inspect the logs and report content before treating a run as successful model analysis.
 
 ## 2. Run on your own server
@@ -84,6 +88,7 @@ Set `paper_input.prefer_latex: false` to use the previous PDF mode: files up to 
 | `PAPERS_RELEVANCE_FILTER_MODEL`, `PAPERS_DEEP_ANALYSIS_MODEL` | Optional `provider:model_id` override for one stage, replacing `models.*` in the YAML file |
 | `CODEX_RELAY_BASE_URL`, `CODEX_RELAY_API_KEY` | Required by stages using the `codex-relay` provider |
 | `GEMINI_RELAY_BASE_URL`, `GEMINI_RELAY_API_KEY` | Required by stages using the `gemini-relay` provider |
+| `ARIA_RELAY_BASE_URL`, `ARIA_RELAY_API_KEY` | Required by stages using the `aria-relay` provider |
 | `PAPERS_CONFIG` | YAML file; defaults to the checkout's `config/config.yaml` |
 | `PAPERS_DATA_DIR` | Report and index directory; defaults to the checkout's `data` directory |
 | `PAPERS_WEB_REPORTS` | Set to `1` for HTTP reading with per-paper detail loading; default keeps standalone HTML |
@@ -99,7 +104,9 @@ Set `paper_input.prefer_latex: false` to use the previous PDF mode: files up to 
 
 Relative `PAPERS_CONFIG` and `PAPERS_DATA_DIR` paths resolve from the process working directory. Use absolute paths for a scheduled service. PDF downloads use the separate `pdf.storage_dir` YAML setting, which resolves relative paths from the code checkout; use an absolute path to place PDFs on another disk.
 
-Each stage under `models` names a `provider`. `openrouter` is the default and the only provider with cost accounting. `codex-relay` sends OpenAI Responses requests and `gemini-relay` sends Anthropic Messages requests to a relay you operate; both base URLs end in `/v1`. A relay reports no request cost, so `PAPERS_BUDGET_USD` is refused when any stage uses one. A relay receives papers as text and inline images only: keep `paper_input.prefer_latex` enabled, because the legacy native PDF input exists only on OpenRouter and otherwise falls back to the abstract. The Codex relay does not accept a temperature, so that setting is ignored there.
+Each stage under `models` names a `provider`. `openrouter` is the default and the only provider with cost accounting. `codex-relay` sends OpenAI Responses requests. `gemini-relay` and `aria-relay` send Anthropic Messages requests. Relay base URLs end in `/v1`. A relay reports no request cost, so `PAPERS_BUDGET_USD` is refused when any stage uses one. A relay receives papers as text and inline images only. Keep `paper_input.prefer_latex` enabled, because the legacy native PDF input exists only on OpenRouter and otherwise falls back to the abstract. The Codex relay does not accept a temperature, so that setting is ignored there.
+
+With `aria-relay`, set `model_id` to one route or a comma-separated list of distinct routes in priority order. The client tries the next route for eligible capacity, quota, rate-limit, or image-support rejections before generation. An interrupted response after a model accepts the request fails the analysis for that paper.
 
 Real collection prepares the output directories and checks that they can be written before making network requests. The read-only `--check` command intentionally does not create these directories.
 

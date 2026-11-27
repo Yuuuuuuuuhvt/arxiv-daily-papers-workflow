@@ -9,15 +9,18 @@ inline images only.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 
 import httpx
 
 from .config import PROVIDER_ENV, get_env
+from .models import ModelCompletion, model_id
 
 # Anthropic Messages requires max_tokens, and thinking models spend it before
 # they write the answer, so a small value returns empty content.
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
+logger = logging.getLogger(__name__)
 
 
 def _split_system(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -110,7 +113,50 @@ Reader = Callable[[dict], tuple[str, bool]]
 _PROTOCOLS: dict[str, tuple[Builder, Reader]] = {
     "codex-relay": (_responses_request, _read_responses_event),
     "gemini-relay": (_messages_request, _read_messages_event),
+    "aria-relay": (_messages_request, _read_messages_event),
 }
+
+
+def _aria_rejected_candidate(status: int, body: bytes, has_images: bool) -> bool:
+    if status in {402, 429, 502, 503, 504}:
+        return True
+    message = body[:8192].decode("utf-8", errors="replace").lower()
+    if status == 403:
+        # Aria can forward both quota and policy rejections as 403.
+        return any(phrase in message for phrase in ("usage limit", "quota exhausted", "quota exceeded", "额度已用完"))
+    return (status == 400 and has_images and ("image" in message or "图片" in message)
+            and any(phrase in message for phrase in ("not supported", "does not support", "unsupported", "不支持")))
+
+
+async def _read_answer(response: httpx.Response, read: Reader, aria: bool, route: str) -> ModelCompletion:
+    parts: list[str] = []
+    reported_model = None
+    try:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or (aria and data == "[DONE]"):
+                continue
+            event = json.loads(data)
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") in ("message_start", "response.created", "response.completed"):
+                metadata = event.get("message", event.get("response"))
+                if isinstance(metadata, dict):
+                    reported_model = model_id(metadata.get("model")) or reported_model
+            text, finished = read(event)
+            parts.append(text)
+            if finished:
+                content = "".join(parts)
+                if not content:
+                    raise ValueError("Empty content in response")
+                return ModelCompletion(content, reported_model or model_id(route))
+    except httpx.TransportError as error:
+        if aria:
+            raise ValueError("Aria stream interrupted after the model accepted the request") from error
+        raise
+    raise ValueError("relay stream ended before the response completed")
 
 
 async def relay_completion(
@@ -121,40 +167,34 @@ async def relay_completion(
     temperature: float,
     max_tokens: int | None,
     api_key: str,
-) -> str:
-    """Send one streamed request and return the complete answer text.
+) -> ModelCompletion:
+    """Send one streamed request and return the complete answer and its model.
 
-    Streaming is mandatory on the Codex relay and keeps long analyses inside
-    the relay's idle timeout. 429 and 5xx raise httpx.HTTPStatusError for the
-    caller's retry loop; every other failure is a ValueError because resending
-    the same request would fail the same way.
+    Aria routes may reject a request before generation and select the next
+    configured model. An incomplete accepted stream cannot be used or rerouted.
     """
     build, read = _PROTOCOLS[provider]
-    path, payload = build(model, messages, temperature, max_tokens)
-    url = get_env(PROVIDER_ENV[provider][1]).rstrip("/") + path
-    # Both relays accept a bearer key; anthropic-version is ignored by Responses.
+    base = get_env(PROVIDER_ENV[provider][1]).rstrip("/")
     headers = {"Authorization": f"Bearer {api_key}", "anthropic-version": "2023-06-01"}
-    parts: list[str] = []
-    async with client.stream("POST", url, headers=headers, json=payload) as resp:
-        if resp.status_code != 200:
-            await resp.aread()
-            if resp.status_code == 429 or resp.status_code >= 500:
-                raise httpx.HTTPStatusError(
-                    f"status {resp.status_code}", request=resp.request, response=resp
-                )
-            # The body is deliberately not logged or embedded here.
-            raise ValueError(f"relay rejected the request with status {resp.status_code}")
-        async for line in resp.aiter_lines():
-            if not line.startswith("data:"):
-                continue  # event names, blank separators and keep-alive comments
-            event = json.loads(line[5:])
-            if not isinstance(event, dict):
-                continue
-            text, finished = read(event)
-            parts.append(text)
-            if finished:
-                content = "".join(parts)
-                if not content:
-                    raise ValueError("Empty content in response")
-                return content
-    raise ValueError("relay stream ended before the response completed")
+    aria = provider == "aria-relay"
+    routes = model.split(",") if aria else [model]
+    has_images = aria and any(part["type"] == "image_url" for message in messages
+                              if message["role"] != "system" for part in _parts(message["content"]))
+    for route in routes:
+        path, payload = build(route, messages, temperature, max_tokens)
+        async with client.stream("POST", base + path, headers=headers, json=payload) as resp:
+            if resp.status_code != 200:
+                body = await resp.aread()
+                if aria and _aria_rejected_candidate(resp.status_code, body, has_images):
+                    logger.warning("Aria model %s rejected the request with HTTP %d", route, resp.status_code)
+                    continue
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    raise httpx.HTTPStatusError(
+                        f"status {resp.status_code}", request=resp.request, response=resp
+                    )
+                raise ValueError(f"relay rejected the request with status {resp.status_code}")
+            completion = await _read_answer(resp, read, aria, route)
+            if aria:
+                logger.info("Aria model %s completed", route)
+            return completion
+    raise ValueError("No configured Aria model could serve the request")

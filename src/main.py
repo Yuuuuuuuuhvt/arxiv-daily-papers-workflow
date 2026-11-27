@@ -157,7 +157,8 @@ def _save_checkpoint(data_dir: Path, date_str: str, state: dict) -> None:
     os.replace(temporary, directory / f"{date_str}.json")
 
 
-async def run_pipeline(*, quick_start: bool = False, check_only: bool = False, resume_date: str = "") -> None:
+async def run_pipeline(*, quick_start: bool = False, check_only: bool = False, resume_date: str = "",
+                       retry_empty_date: str = "") -> None:
     setup_logging()
     logger = logging.getLogger("pipeline")
     try:
@@ -179,6 +180,11 @@ async def run_pipeline(*, quick_start: bool = False, check_only: bool = False, r
         if resume_date and limit:
             # The unfinished run already holds this date's ledger, which is never reset.
             raise ValueError("--resume cannot run under PAPERS_BUDGET_USD")
+        if retry_empty_date:
+            if datetime.strptime(retry_empty_date, "%Y-%m-%d").strftime("%Y-%m-%d") != retry_empty_date:
+                raise ValueError("--retry-empty must use YYYY-MM-DD")
+            if report_date or resume_date or quick_start or limit:
+                raise ValueError("--retry-empty requires a current announcement run without trial or budget mode")
     except (OSError, ValueError, ArithmeticError) as exc:
         logger.error("Setup failed: %s. See README.md for configuration and environment variables.", exc)
         raise SystemExit(2) from None
@@ -189,26 +195,35 @@ async def run_pipeline(*, quick_start: bool = False, check_only: bool = False, r
     if quick_start:
         maximum = min(maximum, 2) if maximum else 2
         logger.info("Quick start: at most %d new papers; no PDF downloads, DeepResearch, email or git pushes", maximum)
-    date_str = resume_date or report_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    date_str = resume_date or retry_empty_date or report_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     # A timer catch-up or manual duplicate must not create a second paid run.
     summary_path = data_dir / "run-metadata" / f"{date_str}.json"
-    if not quick_start and summary_path.is_file():
-        previous = json.loads(summary_path.read_text(encoding="utf-8"))
+    previous = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    if retry_empty_date:
+        if previous.get("status") != "no_candidates" or previous.get("query_mode") != "announced-rss":
+            logger.error("--retry-empty requires a prior no_candidates announcement run for %s", date_str)
+            raise SystemExit(1)
+    elif not quick_start and not (resume_date and previous.get("status") == "no_candidates"):
         if previous.get("status") in {"completed", "no_candidates", "no_relevant_papers", "already_indexed"} and all(
             (data_dir / "reports" / f"{date_str}.{suffix}").is_file() for suffix in ("md", "html")
         ):
             logger.info("Daily report for %s already completed; no requests made", date_str)
             return
     summary = {"date": date_str, "query_mode": "submitted-date-utc" if report_date else "announced-rss", "email_sent": False}
+    if retry_empty_date:
+        summary["retried_empty_report"] = True
     resume = None
     if resume_date:
         try:
             resume = json.loads((data_dir / "checkpoints" / f"{date_str}.json").read_text(encoding="utf-8"))
-            previous = json.loads(summary_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             logger.error("Cannot resume %s: %s", date_str, exc)
             raise SystemExit(2) from None
+        if resume["stage"] == "no_candidates":
+            logger.info("Daily report for %s has no candidates to resume", date_str)
+            return
         summary.update({key: previous[key] for key in ("query_mode", "candidates") if key in previous}, resumed=True)
+        summary.update(resume.get("collection", {}))
     pdf_config = config.get("pdf", {})
     pdf_dir = None
     if not quick_start and pdf_config.get("download_enabled", False):
@@ -257,7 +272,7 @@ async def _collect_and_report(config: dict, api_keys: dict[str, str], report_dat
     errors: list[dict] = []
     if resume is None:
         logger.info("=== Fetching papers ===")
-        candidates = hybrid_fetch(config, report_date or None)
+        candidates = hybrid_fetch(config, report_date or None, date_str)
         summary["candidates"] = len(candidates)
         if not candidates:
             save_empty_run(date_str, "no_candidates", config, summary, data_dir)
@@ -275,8 +290,8 @@ async def _collect_and_report(config: dict, api_keys: dict[str, str], report_dat
         # saved candidates are the only way to finish exactly that batch. The
         # stages below then repeat only what is missing. Checkpoints store
         # datetimes as text.
-        new_papers = [ArxivPaper(**{**entry, "published": datetime.fromisoformat(entry["published"]),
-                                    "updated": datetime.fromisoformat(entry["updated"])})
+        new_papers = [ArxivPaper(**{**entry, "published": datetime.fromisoformat(entry["published"]) if entry["published"] else None,
+                                    "updated": datetime.fromisoformat(entry["updated"]) if entry["updated"] else None})
                       for entry in resume["candidates"]]
         by_id = {paper.arxiv_id: paper for paper in new_papers}
         core_papers = [by_id[arxiv_id] for arxiv_id in resume["core_ids"]]
@@ -284,6 +299,7 @@ async def _collect_and_report(config: dict, api_keys: dict[str, str], report_dat
         classified = resume["classified"]
         analyses = {key: AnalysisResult(**value) for key, value in resume["analyses"].items()}
         deep_reports = dict(resume["deep_research_reports"])
+        summary.setdefault("candidates", len(new_papers))
         summary["new_papers"] = len(new_papers)
         logger.info("Resuming %s: %d papers, %d classified, %d analyzed, %d deep research",
                     date_str, len(new_papers), classified, len(analyses), len(deep_reports))
@@ -291,6 +307,8 @@ async def _collect_and_report(config: dict, api_keys: dict[str, str], report_dat
     def report_state(stage: str) -> dict:
         return {
                 "date": date_str, "stage": stage, "candidates": [asdict(p) for p in new_papers],
+                "collection": {key: summary[key] for key in ("query_mode", "candidates", "retried_empty_report")
+                               if key in summary},
                 "classified": classified, "core_ids": [p.arxiv_id for p in core_papers],
                 "peripheral_ids": [p.arxiv_id for p in peripheral_papers],
                 "analyses": {key: asdict(value) for key, value in analyses.items()},
@@ -416,7 +434,8 @@ async def _collect_and_report(config: dict, api_keys: dict[str, str], report_dat
     save_run_summary(date_str, summary, data_dir)
     checkpoint(status)
 
-    skip_email = quick_start or status != "completed" or os.environ.get("SKIP_EMAIL", "").strip().lower() in ("1", "true", "yes")
+    skip_email = (quick_start or status != "completed" or summary.get("retried_empty_report")
+                  or os.environ.get("SKIP_EMAIL", "").strip().lower() in ("1", "true", "yes"))
     mail_keys = ("MAIL_SMTP_HOST", "MAIL_SMTP_PORT", "MAIL_USERNAME", "MAIL_PASSWORD", "MAIL_FROM", "MAIL_TO")
     mail = {key: get_env(key, required=False) for key in mail_keys}
     if not skip_email and all(mail.values()):
@@ -442,8 +461,10 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Check local configuration without network requests or file writes")
     parser.add_argument("--quick-start", action="store_true", default=os.environ.get("PAPERS_QUICK_START", "").strip().lower() in ("1", "true", "yes"), help="Process at most two new papers in a separate trial directory without PDFs, DeepResearch, email or git pushes; model API calls still incur charges")
     parser.add_argument("--resume", metavar="YYYY-MM-DD", default="", help="Finish an unfinished run from its checkpoint: keep its saved results and repeat only the missing classification, analysis and DeepResearch")
+    parser.add_argument("--retry-empty", metavar="YYYY-MM-DD", default="", help="Recollect an empty announcement report while that day's RSS batch is still available, without sending mail")
     args = parser.parse_args()
-    asyncio.run(run_pipeline(quick_start=args.quick_start, check_only=args.check, resume_date=args.resume))
+    asyncio.run(run_pipeline(quick_start=args.quick_start, check_only=args.check, resume_date=args.resume,
+                             retry_empty_date=args.retry_empty))
 
 
 if __name__ == "__main__":

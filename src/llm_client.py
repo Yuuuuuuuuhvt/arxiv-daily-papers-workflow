@@ -9,6 +9,7 @@ import logging
 import httpx
 
 from .budget import BudgetExceeded, RunBudget, current_budget, parse_cost
+from .models import ModelCompletion, model_id
 from .relay_client import relay_completion
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,11 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1/chat/completions"
 
 MAX_RETRIES = 3
 BACKOFF_SECONDS = [2, 4, 8]
+# The relays sit behind Cloudflare, which answers 524 when a long DeepResearch request has not
+# produced response headers within 100 s. These timeouts are sporadic, so relays get more
+# attempts with a longer back-off than OpenRouter.
+RELAY_MAX_RETRIES = 5
+RELAY_BACKOFF_SECONDS = [5, 15, 30, 60]
 
 # native bills input tokens, cloudflare-ai is free, pdf-text is its
 # compatibility alias. Any other engine (e.g. mistral-ocr) is billed per page.
@@ -133,8 +139,8 @@ async def _stream_completion(
     rid: int | None,
     headers: dict,
     payload: dict,
-) -> str:
-    """Read one SSE chat completion and return its aggregated content.
+) -> ModelCompletion:
+    """Read one SSE chat completion and return its content and model.
 
     Streaming exists because a long non-streaming PDF request can die with a
     ReadError before any response arrives, which loses the generation id and
@@ -157,6 +163,7 @@ async def _stream_completion(
         parts: list[str] = []
         usage: dict = {}
         generation_id: str | None = None
+        reported_model: str | None = None
         finish_reason: str | None = None
         done = error_event = malformed = False
         async for line in resp.aiter_lines():
@@ -180,6 +187,7 @@ async def _stream_completion(
                 generation_id = chunk_id
                 if rid is not None:
                     budget.annotate(rid, response_id=generation_id)
+            reported_model = model_id(chunk.get("model")) or reported_model
             if isinstance(chunk.get("usage"), dict):
                 usage = chunk["usage"]
             choices = chunk.get("choices")
@@ -220,7 +228,7 @@ async def _stream_completion(
     content = "".join(parts)
     if not content:
         raise ValueError("Empty content in response")
-    return content
+    return ModelCompletion(content, reported_model)
 
 
 async def _call_relay(
@@ -230,13 +238,13 @@ async def _call_relay(
     temperature: float,
     max_tokens: int | None,
     api_key: str,
-) -> str:
-    """Retry transport failures, 429 and 5xx on the same schedule as OpenRouter.
+) -> ModelCompletion:
+    """Retry transport failures, 429 and 5xx on the relay schedule above.
 
     Every attempt opens a new connection, because a relay closes the connection
     after answering 401 without reading the request body."""
     last_exc: Exception | None = None
-    for attempt in range(MAX_RETRIES):
+    for attempt in range(RELAY_MAX_RETRIES):
         try:
             async with httpx.AsyncClient(timeout=480) as client:
                 return await relay_completion(
@@ -244,14 +252,14 @@ async def _call_relay(
                 )
         except (httpx.HTTPStatusError, httpx.TransportError) as exc:
             last_exc = exc
-            if attempt < MAX_RETRIES - 1:
-                wait = BACKOFF_SECONDS[attempt]
+            if attempt < RELAY_MAX_RETRIES - 1:
+                wait = RELAY_BACKOFF_SECONDS[attempt]
                 logger.warning("LLM call failed (attempt %d/%d), retrying in %ds: %s: %s",
-                               attempt + 1, MAX_RETRIES, wait, type(exc).__name__, exc)
+                               attempt + 1, RELAY_MAX_RETRIES, wait, type(exc).__name__, exc)
                 await asyncio.sleep(wait)
     logger.error("LLM call failed after %d attempt(s), not retrying: %s: %s",
-                 MAX_RETRIES, type(last_exc).__name__, last_exc)
-    raise RuntimeError(f"LLM call failed after {MAX_RETRIES} attempt(s)") from last_exc
+                 RELAY_MAX_RETRIES, type(last_exc).__name__, last_exc)
+    raise RuntimeError(f"LLM call failed after {RELAY_MAX_RETRIES} attempt(s)") from last_exc
 
 
 async def call_llm(
@@ -264,6 +272,23 @@ async def call_llm(
     stream: bool = False,
     provider: str = "openrouter",
 ) -> str:
+    completion = await complete_llm(
+        model, messages, temperature, max_tokens, api_key, plugins, stream, provider
+    )
+    return completion.text
+
+
+async def complete_llm(
+    model: str,
+    messages: list[dict],
+    temperature: float = 0.1,
+    max_tokens: int | None = None,
+    api_key: str = "",
+    plugins: list[dict] | None = None,
+    stream: bool = False,
+    provider: str = "openrouter",
+) -> ModelCompletion:
+    """Return a completed answer with the model reported by the provider or the successful route."""
     if provider != "openrouter":
         # plugins and stream only describe OpenRouter requests; a relay always
         # streams and rejects file content while building its request.
@@ -343,7 +368,7 @@ async def call_llm(
                     # Truncated output is unusable and a retry would only
                     # spend more of the budget on the same limit.
                     raise ValueError("Response truncated (finish_reason=length)")
-                return content
+                return ModelCompletion(content, model_id(data.get("model")))
         except BudgetExceeded:
             raise
         except Exception as exc:

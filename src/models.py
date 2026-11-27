@@ -1,8 +1,20 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
+
+
+def model_id(value: object) -> str | None:
+    """Accept identifiers that can be published as a single Markdown code span."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*", value) else None
+
+
+@dataclass(frozen=True)
+class ModelCompletion:
+    text: str
+    model: str | None
 
 
 @dataclass
@@ -14,8 +26,8 @@ class ArxivPaper:
     authors: list[str]
     categories: list[str]
     primary_category: str
-    published: datetime
-    updated: datetime
+    published: datetime | None
+    updated: datetime | None
     pdf_url: str
     abs_url: str
     comment: Optional[str] = None
@@ -54,6 +66,7 @@ class AnalysisResult:
     key_terms: list[str] = field(default_factory=list)
     related_work_context: str = ""
     weighted_score: float = 0.0
+    generation_model: str | None = None
 
 
 def paper_to_index_entry(
@@ -66,8 +79,8 @@ def paper_to_index_entry(
         "authors": paper.authors,
         "categories": paper.categories,
         "primary_category": paper.primary_category,
-        "published": paper.published.isoformat() if isinstance(paper.published, datetime) else str(paper.published),
-        "updated": paper.updated.isoformat() if isinstance(paper.updated, datetime) else str(paper.updated),
+        "published": paper.published.isoformat() if isinstance(paper.published, datetime) else paper.published,
+        "updated": paper.updated.isoformat() if isinstance(paper.updated, datetime) else paper.updated,
         "abs_url": paper.abs_url,
         "pdf_url": paper.pdf_url,
         "release_pdf_url": release_pdf_url,

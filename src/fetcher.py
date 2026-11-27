@@ -5,6 +5,7 @@ import re
 import time
 from datetime import datetime, timezone
 from html import unescape
+from uuid import uuid4
 
 import arxiv
 import feedparser
@@ -13,6 +14,9 @@ import httpx
 from .models import ArxivPaper
 
 logger = logging.getLogger(__name__)
+RSS_GROUP_SIZE = 4
+RSS_ENTRY_LIMIT = 2000
+RSS_RETRY_DELAYS = (0, 15, 45)
 
 
 def _strip_version(arxiv_id: str) -> tuple[str, int]:
@@ -157,28 +161,27 @@ def _parse_rss_entry(entry: dict) -> tuple[str, ArxivPaper | None, dict]:
     for a in entry.get("authors", []):
         authors.extend([name.strip() for name in a.get("name", "").split(",") if name.strip()])
 
-    # Parse published date
-    pub_parsed = entry.get("published_parsed")
-    if pub_parsed:
-        published = datetime(*pub_parsed[:6], tzinfo=timezone.utc)
-    else:
-        published = datetime.now(timezone.utc)
+    # RSS's pubDate is the announcement date. The official GUID carries the
+    # paper version and is enough to locate versioned source without a date.
+    guid = re.fullmatch(r"oai:arXiv\.org:(\d{4}\.\d{4,5})v([1-9]\d*)", entry.get("id", ""))
+    version = int(guid.group(2)) if guid and guid.group(1) == arxiv_id else 0
+    source_id = f"{arxiv_id}v{version}" if version else arxiv_id
 
     categories = [tag.get("term", "") for tag in entry.get("tags", [])
                   if tag.get("term", "") not in ("new", "replace", "cross", "replace-cross")]
 
     paper = ArxivPaper(
         arxiv_id=arxiv_id,
-        version=1,
+        version=version,
         title=entry.get("title", "").replace("\n", " ").strip(),
         abstract=abstract.replace("\n", " ").strip(),
         authors=authors,
         categories=categories or [primary_category] if primary_category else [],
         primary_category=primary_category,
-        published=published,
-        updated=published,
-        pdf_url=f"https://arxiv.org/pdf/{arxiv_id}",
-        abs_url=entry.get("link", f"https://arxiv.org/abs/{arxiv_id}"),
+        published=None,
+        updated=None,
+        pdf_url=f"https://arxiv.org/pdf/{source_id}",
+        abs_url=f"https://arxiv.org/abs/{source_id}",
         announce_type=announce_type,
         rss_pub_date=entry.get("published", ""),
     )
@@ -186,27 +189,65 @@ def _parse_rss_entry(entry: dict) -> tuple[str, ArxivPaper | None, dict]:
     return arxiv_id, paper, metadata
 
 
-def fetch_rss(config: dict) -> tuple[dict[str, ArxivPaper], dict[str, dict]]:
-    """Fetch RSS and return both full papers and metadata dicts."""
-    categories = config["arxiv"].get("rss_categories", "cs.CV+cs.RO+cs.AI+cs.LG+cs.MA")
-    url = f"https://rss.arxiv.org/rss/{categories}"
-    logger.info("Fetching RSS: %s", url)
+def _fetch_rss_group(categories: list[str], expected_date: str) -> list[dict]:
+    group = "+".join(categories)
+    url = f"https://rss.arxiv.org/rss/{group}"
+    for delay in RSS_RETRY_DELAYS:
+        if delay:
+            time.sleep(delay)
+        try:
+            # A cached HTTP 200 can contain an empty batch even after arXiv
+            # has generated today's entries. A fresh URL bypasses that cache.
+            response = httpx.get(f"{url}?refresh={uuid4().hex}", timeout=60, follow_redirects=True)
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+            if feed.bozo or not feed.version:
+                raise ValueError("invalid feed")
+            published = feed.feed.get("published_parsed")
+            batch_date = datetime(*published[:6], tzinfo=timezone.utc).date().isoformat() if published else None
+            if batch_date != expected_date:
+                raise ValueError(f"announcement date {batch_date}, expected {expected_date}")
+            if not feed.entries:
+                raise ValueError("empty announcement feed")
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("RSS group %s rejected: %s", group, exc)
+            continue
+        if len(feed.entries) < RSS_ENTRY_LIMIT:
+            logger.info("RSS group %s returned %d entries for %s", group, len(feed.entries), batch_date)
+            return feed.entries
+        # A response at the arXiv RSS limit may have omitted entries.
+        if len(categories) == 1:
+            raise ValueError(f"arXiv RSS category {group} reached the {RSS_ENTRY_LIMIT}-entry limit")
+        middle = len(categories) // 2
+        return (_fetch_rss_group(categories[:middle], expected_date)
+                + _fetch_rss_group(categories[middle:], expected_date))
+    raise ValueError(f"Could not verify arXiv RSS group {group} for {expected_date}")
 
-    response = httpx.get(url, timeout=60, follow_redirects=True)
-    response.raise_for_status()
-    feed = feedparser.parse(response.content)
-    if feed.bozo or not feed.version:
-        raise ValueError("arXiv RSS is not a valid feed; refusing to report an empty day")
+
+def fetch_rss(config: dict, expected_date: str | None = None) -> tuple[dict[str, ArxivPaper], dict[str, dict]]:
+    """Fetch and verify the full arXiv announcement batch before filtering."""
+    expected_date = expected_date or datetime.now(timezone.utc).date().isoformat()
+    categories = config["arxiv"].get("rss_categories", "cs.CV+cs.RO+cs.AI+cs.LG+cs.MA").split("+")
     papers: dict[str, ArxivPaper] = {}
     metadata: dict[str, dict] = {}
-
-    for entry in feed.entries:
-        arxiv_id, paper, meta = _parse_rss_entry(entry)
-        if not arxiv_id:
-            continue
-        metadata[arxiv_id] = meta
-        if paper:
+    priority = {"new": 2, "cross": 1, "replace": 0, "replace-cross": 0}
+    for start in range(0, len(categories), RSS_GROUP_SIZE):
+        for entry in _fetch_rss_group(categories[start:start + RSS_GROUP_SIZE], expected_date):
+            arxiv_id, paper, meta = _parse_rss_entry(entry)
+            if not arxiv_id or paper is None:
+                continue
+            previous = papers.get(arxiv_id)
+            if previous:
+                categories_seen = list(dict.fromkeys(previous.categories + paper.categories))
+                if priority.get(previous.announce_type, 0) >= priority.get(paper.announce_type, 0):
+                    previous.categories = categories_seen
+                    continue
+                paper.categories = categories_seen
             papers[arxiv_id] = paper
+            metadata[arxiv_id] = meta
+
+    if not papers:
+        raise ValueError(f"No recognizable arXiv RSS entries for {expected_date}")
 
     logger.info("RSS returned %d entries", len(metadata))
     return papers, metadata
@@ -229,13 +270,14 @@ def _matches_direction(paper: ArxivPaper, direction: dict) -> bool:
     )
 
 
-def hybrid_fetch(config: dict, report_date: str | None = None) -> list[ArxivPaper]:
+def hybrid_fetch(config: dict, report_date: str | None = None,
+                 announcement_date: str | None = None) -> list[ArxivPaper]:
     if report_date:
         api_papers = fetch_api(config, report_date)
         # 补收按 UTC 首次提交日期查询，不能把当前 RSS 当作历史公告。
         return [paper for paper in api_papers.values()
-                if paper.published.astimezone(timezone.utc).strftime("%Y-%m-%d") == report_date]
-    rss_papers, _ = fetch_rss(config)
+                if paper.published and paper.published.astimezone(timezone.utc).strftime("%Y-%m-%d") == report_date]
+    rss_papers, _ = fetch_rss(config, announcement_date)
     selected = {}
     for paper_id, paper in rss_papers.items():
         if paper.announce_type not in ("new", "cross"):
@@ -246,25 +288,33 @@ def hybrid_fetch(config: dict, report_date: str | None = None) -> list[ArxivPape
                 selected[paper_id] = paper
                 break
 
-    # Announcement membership, not the first submission date, defines a daily
-    # batch. Hydrate every selected ID so RSS's announcement timestamp and
-    # placeholder version never become the source/PDF identity.
-    client = arxiv.Client(delay_seconds=config["arxiv"].get("api_delay_seconds", 3),
-                          num_retries=config["arxiv"].get("api_num_retries", 5))
+    # The RSS batch fixes membership and provides verified source versions.
+    # The API adds submission dates and optional bibliographic fields. Stop
+    # calling it on rate limiting, and keep the versioned RSS entries.
+    client = arxiv.Client(delay_seconds=config["arxiv"].get("api_delay_seconds", 3), num_retries=0)
     papers = {}
     ids = list(selected)
-    for start in range(0, len(ids), 100):
-        batch = ids[start:start + 100]
-        search = arxiv.Search(id_list=batch, max_results=len(batch))
-        for result in client.results(search):
-            paper_id = _strip_version(result.entry_id.split("/")[-1])[0]
-            if paper_id not in batch:
-                raise ValueError("arXiv API returned an unrequested paper")
-            announcement = selected[paper_id]
-            paper = _result_to_paper(result, announcement.matched_direction)
-            paper.announce_type = announcement.announce_type
-            paper.rss_pub_date = announcement.rss_pub_date
-            papers[paper_id] = paper
+    try:
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            search = arxiv.Search(id_list=batch, max_results=len(batch))
+            for result in client.results(search):
+                paper_id = _strip_version(result.entry_id.split("/")[-1])[0]
+                if paper_id not in batch:
+                    raise ValueError("arXiv API returned an unrequested paper")
+                announcement = selected[paper_id]
+                paper = _result_to_paper(result, announcement.matched_direction)
+                paper.announce_type = announcement.announce_type
+                paper.rss_pub_date = announcement.rss_pub_date
+                papers[paper_id] = paper
+    except arxiv.HTTPError as exc:
+        if exc.status not in {429, 503, 504}:
+            raise
+        missing = [selected[paper_id] for paper_id in ids if paper_id not in papers]
+        if any(paper.version < 1 for paper in missing):
+            raise ValueError("arXiv RSS did not identify every missing paper version") from exc
+        papers.update((paper.arxiv_id, paper) for paper in missing)
+        logger.warning("arXiv API HTTP %d; used versioned RSS metadata for %d papers", exc.status, len(missing))
     if set(papers) != set(selected):
         raise ValueError("arXiv API omitted announced papers; refusing a partial collection")
     logger.info("Announcement fetch: %d RSS entries -> %d candidates", len(rss_papers), len(papers))

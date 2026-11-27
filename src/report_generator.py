@@ -10,7 +10,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
 from .config import TEMPLATES_DIR, DATA_DIR, release_pdf_url
-from .models import AnalysisResult, ArxivPaper
+from .models import AnalysisResult, ArxivPaper, model_id
 from .html_report import generate_html_report, generate_web_report
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ def _paper_view(
         "hjfy_url": hjfy_template.format(arxiv_id=paper.arxiv_id),
         "code_url": analysis.code_url,
         "one_line_summary": analysis.one_line_summary,
+        "generation_model": model_id(analysis.generation_model),
         "detailed_summary": analysis.detailed_summary,
         "direction_display": DIRECTION_DISPLAY.get(analysis.direction, analysis.direction),
         "tags_display": " ".join(analysis.tags),

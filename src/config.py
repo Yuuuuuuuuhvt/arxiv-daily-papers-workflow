@@ -20,6 +20,7 @@ PROVIDER_ENV = {
     "openrouter": ("OPENROUTER_API_KEY", None),
     "codex-relay": ("CODEX_RELAY_API_KEY", "CODEX_RELAY_BASE_URL"),
     "gemini-relay": ("GEMINI_RELAY_API_KEY", "GEMINI_RELAY_BASE_URL"),
+    "aria-relay": ("ARIA_RELAY_API_KEY", "ARIA_RELAY_BASE_URL"),
 }
 
 
@@ -51,6 +52,11 @@ def load_config() -> dict:
             raise ValueError(f"Configure models.{stage}.model_id")
         if model.setdefault("provider", "openrouter") not in PROVIDER_ENV:
             raise ValueError(f"models.{stage}.provider must be one of {', '.join(PROVIDER_ENV)}")
+        if model["provider"] == "aria-relay":
+            routes = [route.strip() for route in model["model_id"].split(",")]
+            if not all(routes) or len(set(routes)) != len(routes):
+                raise ValueError(f"models.{stage}.model_id must list distinct, non-empty Aria routes")
+            model["model_id"] = ",".join(routes)
         batch_size = model.get("batch_size", 1)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError(f"models.{stage}.batch_size must be a positive integer")

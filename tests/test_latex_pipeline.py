@@ -11,7 +11,7 @@ from PIL import Image
 from pypdf import PdfWriter
 
 from src import deep_research, latex_source
-from src.models import ArxivPaper
+from src.models import ArxivPaper, ModelCompletion
 
 
 def test_latex_payload_keeps_body_captions_and_every_image(monkeypatch, tmp_path):
@@ -34,9 +34,9 @@ def test_latex_payload_keeps_body_captions_and_every_image(monkeypatch, tmp_path
             image = base64.b64decode(content[2 + 2*i]['image_url']['url'].split(',')[1])
             assert image == figure.path.read_bytes()
         assert kwargs['stream'] is True and 'plugins' not in kwargs
-        return 'Verified complete synthetic input'
+        return ModelCompletion('Verified complete synthetic input', 'vision-model')
     monkeypatch.setattr(latex_source, 'prepare_latex_source', prepare)
-    monkeypatch.setattr(deep_research, 'call_llm', inspect)
+    monkeypatch.setattr(deep_research, 'complete_llm', inspect)
     result = asyncio.run(deep_research.generate_deep_research(
         paper, {'model_id': 'test'}, 'test', source_config={'storage_dir':str(tmp_path / 'cache')}))
     assert result.startswith('> 输入依据：LaTeX') and len(calls) == 1
@@ -68,9 +68,9 @@ def test_pdf_fallback_keeps_all_pages_and_checks_version(monkeypatch, tmp_path):
     async def inspect(**kwargs):
         calls.append(kwargs)
         assert sum(p['type']=='image_url' for p in kwargs['messages'][1]['content']) == 2
-        return 'PDF visual analysis'
+        return ModelCompletion('PDF visual analysis', 'vision-model')
     monkeypatch.setattr(latex_source, 'prepare_latex_source', unavailable)
-    monkeypatch.setattr(deep_research, 'call_llm', inspect)
+    monkeypatch.setattr(deep_research, 'complete_llm', inspect)
     async def run():
         return await deep_research.generate_deep_research(paper, {'model_id':'test'}, 'test',
             pdf_config={'storage_dir':str(tmp_path)}, source_config={'storage_dir':str(tmp_path/'cache')})
@@ -98,16 +98,18 @@ def test_oversized_input_is_read_in_segments_then_synthesized(monkeypatch, tmp_p
         user = kwargs['messages'][1]['content']
         if isinstance(user, list):
             assert 'Complete body text' in user[0]['text']
-            return 'saw ' + ' and '.join(p['text'].split('\n')[1] for p in user[1:] if p['type'] == 'text')
-        return 'Final report'
+            records = ' and '.join(p['text'].split('\n')[1] for p in user[1:] if p['type'] == 'text')
+            return ModelCompletion('saw ' + records, 'vision-model')
+        return ModelCompletion('Final report', 'synthesis-model')
     monkeypatch.setattr(latex_source, 'prepare_latex_source', prepare)
-    monkeypatch.setattr(deep_research, 'call_llm', answer)
+    monkeypatch.setattr(deep_research, 'complete_llm', answer)
     # Three 300-pixel images fill one request, so four images need two requests.
     # They are shared evenly as two and two, not filled as three and one.
     monkeypatch.setattr(figure_input, 'DEFAULT_MAX_TOTAL_PIXELS', 900)
     result = asyncio.run(deep_research.generate_deep_research(
         paper, {'model_id': 'test'}, 'test', source_config={'storage_dir': str(tmp_path / 'cache'), 'max_segments': 2}))
     assert result.startswith('> 输入依据：LaTeX 正文与引用图片，4 张图像，分 2 段阅读，') and result.endswith('Final report')
+    assert '> 生成模型：`synthesis-model`' in result and 'vision-model' not in result
     assert [sum(p['type'] == 'image_url' for p in call['messages'][1]['content']) for call in calls[:2]] == [2, 2]
     synthesis = calls[2]['messages'][1]['content']
     assert len(calls) == 3 and 'Complete body text' in synthesis
@@ -119,3 +121,7 @@ def test_oversized_input_is_read_in_segments_then_synthesized(monkeypatch, tmp_p
     uneven = [([{'type': 'text', 'text': str(pixels)}], 10, pixels) for pixels in (100, 700, 800, 200)]
     assert [len(parts) for parts, _ in deep_research._pack_segments(0, uneven, 900)] == [2, 1, 1]
     assert deep_research._pack_segments(7, [], 900) == [([], 7)]
+    images = [([{"type": "text", "text": str(i)}], 5, 100) for i in range(3)]
+    segments = deep_research._pack_segments(5, images, 900, max_bytes=15)
+    assert sorted(size for _, size in segments) == [10, 15]
+    assert [part["text"] for parts, _ in segments for part in parts] == ["0", "1", "2"]

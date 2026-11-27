@@ -9,7 +9,7 @@ import pytest
 from src import main, deep_analysis, deep_research, relevance_filter
 from src.budget import BudgetExceeded
 from src.config import load_config
-from src.models import AnalysisResult, ArxivPaper
+from src.models import AnalysisResult, ArxivPaper, ModelCompletion
 
 
 def test_budget_stop_preserves_completed_work_and_escapes_fallbacks(monkeypatch, tmp_path):
@@ -65,8 +65,9 @@ def test_budget_stop_preserves_completed_work_and_escapes_fallbacks(monkeypatch,
 
     async def exhausted(**kwargs):
         raise BudgetExceeded("Budget exhausted before sending")
-    for module in (relevance_filter, deep_analysis, deep_research):
-        monkeypatch.setattr(module, "call_llm", exhausted)
+    monkeypatch.setattr(relevance_filter, "call_llm", exhausted)
+    for module in (deep_analysis, deep_research):
+        monkeypatch.setattr(module, "complete_llm", exhausted)
     for operation in (
         lambda: relevance_filter.filter_relevance(papers[:1], config["models"]["relevance_filter"], "test-key"),
         lambda: deep_analysis.analyze_paper(papers[0], config["models"]["deep_analysis"], config["scoring"], "test-key"),
@@ -85,22 +86,23 @@ def test_pdf_transport_and_strict_source_handling(monkeypatch, tmp_path):
     async def inspect(**kwargs):
         assert kwargs["plugins"] == [{"id": "file-parser", "pdf": {"engine": "native"}}]
         assert kwargs["messages"][1]["content"][1]["file"]["file_data"] == paper.pdf_url
-        return "Full document output"
-    monkeypatch.setattr(deep_research, "call_llm", inspect)
+        return ModelCompletion("Full document output", "pdf-model")
+    monkeypatch.setattr(deep_research, "complete_llm", inspect)
     with pytest.raises(FileNotFoundError):
         asyncio.run(deep_research.generate_deep_research(paper, model, "test", config))
     (tmp_path / "sample.pdf").write_bytes(b"%PDF-synthetic")
     result = asyncio.run(deep_research.generate_deep_research(paper, model, "test", config))
-    assert "PDF 原文" in result
+    assert "PDF 原文" in result and "> 生成模型：`pdf-model`" in result
     async def failing(**kwargs):
         if "plugins" in kwargs:
             raise RuntimeError("PDF unavailable")
-        return "Abstract output"
-    monkeypatch.setattr(deep_research, "call_llm", failing)
+        return ModelCompletion("Abstract output", "abstract-model")
+    monkeypatch.setattr(deep_research, "complete_llm", failing)
     with pytest.raises(RuntimeError, match="PDF unavailable"):
         asyncio.run(deep_research.generate_deep_research(paper, model, "test", config))
     result = asyncio.run(deep_research.generate_deep_research(paper, model, "test", {**config, "require_pdf": False}))
     assert "仅论文摘要" in result and "Abstract output" in result
+    assert "> 生成模型：`abstract-model`" in result
 
 
 def test_large_pdf_reads_every_page_and_rejects_empty_text(monkeypatch, tmp_path):
@@ -127,8 +129,8 @@ def test_large_pdf_reads_every_page_and_rejects_empty_text(monkeypatch, tmp_path
         assert "plugins" not in kwargs and kwargs["stream"] is True
         content = kwargs["messages"][1]["content"]
         assert "First page evidence" in content and "Last page evidence" in content
-        return "Full text result"
-    monkeypatch.setattr(deep_research, "call_llm", inspect)
+        return ModelCompletion("Full text result", "text-model")
+    monkeypatch.setattr(deep_research, "complete_llm", inspect)
     monkeypatch.setattr(deep_research, "_MAX_NATIVE_PDF_BYTES", 5)
     config = {"download_enabled": True, "require_pdf": True, "storage_dir": str(tmp_path)}
     result = asyncio.run(deep_research.generate_deep_research(paper, {"model_id": "test"}, "test", config))
@@ -210,10 +212,14 @@ def test_resume_repeats_only_missing_deep_research(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "analyze_paper", analyze)
     monkeypatch.setattr(main, "generate_deep_research", research)
     monkeypatch.setattr(main, "datetime", type("Frozen", (datetime,), {"now": classmethod(lambda cls, tz=None: day)}))
+    empty = {"status": "no_candidates", "query_mode": "announced-rss", "candidates": 0}
+    main.save_run_summary("2026-11-04", empty, tmp_path)
     with pytest.raises(SystemExit) as stopped:
-        asyncio.run(main.run_pipeline())
+        asyncio.run(main.run_pipeline(retry_empty_date="2026-11-04"))
     assert stopped.value.code == 2 and not (tmp_path / "papers_index.json").exists()
 
+    # Only the checkpoint reached the recovery directory before interruption.
+    main.save_run_summary("2026-11-04", empty, tmp_path)
     for name in ("hybrid_fetch", "filter_relevance", "analyze_paper"):
         monkeypatch.setattr(main, name, unexpected)
     asyncio.run(main.run_pipeline(resume_date="2026-11-04"))
@@ -221,6 +227,7 @@ def test_resume_repeats_only_missing_deep_research(monkeypatch, tmp_path):
     summary = json.loads((tmp_path / "run-metadata/2026-11-04.json").read_text())
     assert summary["status"] == "completed" and summary["resumed"] is True
     assert summary["deep_research_completed"] == 2 and summary["query_mode"] == "announced-rss"
+    assert summary["candidates"] == 2 and summary["retried_empty_report"] is True
     assert set(json.loads((tmp_path / "papers_index.json").read_text())) >= {"done", "failed"}
     report = (tmp_path / "reports/2026-11-04.md").read_text()
     assert "done 的深度解读" in report and "failed 的深度解读" in report

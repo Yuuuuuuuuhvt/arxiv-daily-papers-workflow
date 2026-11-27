@@ -159,6 +159,26 @@ def test_daily_utc_date_and_completed_run_are_idempotent(monkeypatch, tmp_path):
     report_generator.save_html_report("today", today, tmp_path)
     main.save_run_summary(today, {"status": "completed"}, tmp_path)
     asyncio.run(main.run_pipeline())
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(main.run_pipeline(retry_empty_date=today))
+    assert error.value.code == 1
+
+    main.save_run_summary(today, {"status": "no_candidates", "query_mode": "announced-rss"}, tmp_path)
+    saved = (tmp_path / "run-metadata" / f"{today}.json").read_bytes()
+    with monkeypatch.context() as backfill:
+        def unavailable(cfg, report_date, announcement_date):
+            assert report_date is None and announcement_date == today
+            raise ValueError("Unverified announcement date")
+        async def no_budget(*args):
+            return None
+        backfill.setattr(main, "hybrid_fetch", unavailable)
+        backfill.setattr(main, "_load_run_budget", no_budget)
+        asyncio.run(main.run_pipeline())
+        with pytest.raises(ValueError, match="Unverified announcement date"):
+            asyncio.run(main.run_pipeline(retry_empty_date=today))
+    assert (tmp_path / "run-metadata" / f"{today}.json").read_bytes() == saved
+    assert (tmp_path / "reports" / f"{today}.html").read_text() == "today"
+
     (tmp_path / "reports" / f"{today}.html").unlink()
     report_generator.save_html_report("newer", "2026-01-02", tmp_path)
     report_generator.save_html_report("backfill", "2025-12-31", tmp_path)

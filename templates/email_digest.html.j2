@@ -43,6 +43,9 @@ a { color: #2563eb; text-decoration: none; }
 <div class="paper">
   <div class="paper-title">{{ paper.title }}</div>
   <div class="paper-meta">{{ paper.authors_str }} | Score: {{ paper.weighted_score }}/5.0</div>
+  {% if paper.generation_model %}
+  <div class="paper-meta">摘要级分析模型：{{ paper.generation_model }}</div>
+  {% endif %}
   <div class="paper-summary">{{ paper.one_line_summary }}</div>
   <div class="tags">{{ paper.tags_display }}</div>
   <div style="margin-top: 8px; font-size: 13px;">
